@@ -1,5 +1,6 @@
 //! The menu bar item and its menu (native AppKit, built with objc2).
 
+use crate::controls::{self, Command};
 use crate::device::{Cmd, Info, Problem, Slot, Snapshot};
 use crate::mapping::{self, Range};
 use objc2::rc::Retained;
@@ -46,6 +47,7 @@ pub struct Ivars {
     ui: OnceCell<Ui>,
     lumen_range: Cell<Range>,
     kelvin_range: Cell<Range>,
+    link: controls::Link,
 }
 
 define_class!(
@@ -80,30 +82,24 @@ define_class!(
             let ui = self.ui();
             renew_slider(&ui.brightness);
             renew_slider(&ui.warmth);
+            // Bring the Control Center controls up to date with the menu.
+            let _ = self.ivars().tx.send(Cmd::Refresh);
         }
 
         #[unsafe(method(togglePower:))]
         fn toggle_power(&self, sender: &NSSwitch) {
-            let on = sender.state() == NSControlStateValueOn;
-            let _ = self.ivars().tx.send(Cmd::Power(on));
-            self.update_icon(Some(on));
+            self.set_power(sender.state() == NSControlStateValueOn);
         }
 
         #[unsafe(method(brightnessChanged:))]
         fn brightness_changed(&self, sender: &NSSlider) {
-            self.wake_if_off();
-            let fraction = sender.doubleValue();
-            let lumen = mapping::lumen_from_fraction(self.ivars().lumen_range.get(), fraction);
-            self.ui().brightness_value.setStringValue(&percent_label(fraction));
-            let _ = self.ivars().tx.send(Cmd::Brightness(lumen));
+            self.set_brightness(sender.doubleValue());
         }
 
         #[unsafe(method(warmthChanged:))]
         fn warmth_changed(&self, sender: &NSSlider) {
-            self.wake_if_off();
             let kelvin = mapping::kelvin_from_warmth(self.ivars().kelvin_range.get(), sender.doubleValue());
-            self.ui().warmth_value.setStringValue(&kelvin_label(kelvin));
-            let _ = self.ivars().tx.send(Cmd::Temperature(kelvin));
+            self.set_kelvin(kelvin);
         }
 
         #[unsafe(method(toggleLogin:))]
@@ -154,6 +150,28 @@ impl Controller {
         } else {
             NSControlStateValueOff
         });
+    }
+
+    fn set_power(&self, on: bool) {
+        let _ = self.ivars().tx.send(Cmd::Power(on));
+        self.update_icon(Some(on));
+    }
+
+    /// `fraction` of the lumen range; the slider is already in place.
+    fn set_brightness(&self, fraction: f64) {
+        self.wake_if_off();
+        let lumen = mapping::lumen_from_fraction(self.ivars().lumen_range.get(), fraction);
+        self.ui()
+            .brightness_value
+            .setStringValue(&percent_label(fraction));
+        let _ = self.ivars().tx.send(Cmd::Brightness(lumen));
+    }
+
+    /// `kelvin` must be valid for the light; the slider is already in place.
+    fn set_kelvin(&self, kelvin: u16) {
+        self.wake_if_off();
+        self.ui().warmth_value.setStringValue(&kelvin_label(kelvin));
+        let _ = self.ivars().tx.send(Cmd::Temperature(kelvin));
     }
 
     /// Moving a slider while the light is off is a clear intent to see light.
@@ -219,6 +237,12 @@ impl Controller {
                 }
                 set_enabled(ui, true);
                 self.update_icon(Some(on));
+                self.ivars().link.publish(controls::State::Light {
+                    on,
+                    percent: (mapping::fraction_from_lumen(lumen_range, lumen) * 100.0).round()
+                        as u8,
+                    kelvin,
+                });
             }
             Err(problem) => {
                 let (title, detail) = match problem {
@@ -233,8 +257,47 @@ impl Controller {
                 ui.detail.setHidden(false);
                 set_enabled(ui, false);
                 self.update_icon(None);
+                self.ivars().link.publish(controls::State::NoLight);
             }
         }
+    }
+}
+
+impl controls::Handler for Controller {
+    fn link(&self) -> &controls::Link {
+        &self.ivars().link
+    }
+
+    /// A Control Center control was used: act as if the menu had been, then
+    /// re-read the light so the controls get its new state.
+    fn handle(&self, command: Command) {
+        let ui = self.ui();
+        match command {
+            // Without a light, a refresh is the only useful thing to do.
+            _ if !ui.power.isEnabled() => {}
+            Command::Refresh => {}
+            Command::Power(on) => {
+                ui.power.setState(if on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                self.set_power(on);
+            }
+            Command::BrightnessPercent(percent) => {
+                let fraction = f64::from(percent) / 100.0;
+                ui.brightness.borrow().setDoubleValue(fraction);
+                self.set_brightness(fraction);
+            }
+            Command::Kelvin(kelvin) => {
+                // Clamp and snap to what the light accepts.
+                let range = self.ivars().kelvin_range.get();
+                let warmth = mapping::warmth_from_kelvin(range, kelvin);
+                ui.warmth.borrow().setDoubleValue(warmth);
+                self.set_kelvin(mapping::kelvin_from_warmth(range, warmth));
+            }
+        }
+        let _ = self.ivars().tx.send(Cmd::Refresh);
     }
 }
 
@@ -411,6 +474,7 @@ pub fn run(
         ui: OnceCell::new(),
         lumen_range: Cell::new(DEFAULT_LUMEN),
         kelvin_range: Cell::new(DEFAULT_KELVIN),
+        link: controls::Link::new(),
     });
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
 
@@ -493,6 +557,9 @@ pub fn run(
     controller.ivars().ui.set(ui).ok().expect("built once");
     controller.update_icon(None);
     controller.sync_login_item();
+    // The controller lives until the process exits.
+    let forever: &'static Retained<Controller> = Box::leak(Box::new(controller.clone()));
+    controls::observe::<Controller>(forever);
 
     spawn_worker(&controller);
     let _ = controller.ivars().tx.send(Cmd::Refresh);

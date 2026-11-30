@@ -15,6 +15,28 @@ native AppKit UI, no Electron.
 
 The menu bar icon is a lightbulb: filled = on, outline = off, slashed = no light found.
 
+## Control Center (macOS 26+)
+
+The app bundle carries Control Center controls. Add them from Control Center → **Edit Controls** (or System
+Settings → Menu Bar → **Add Controls**) and search for "Litra":
+
+| Control                 | What it does                                     |
+| ----------------------- | ------------------------------------------------ |
+| Litra Light             | Power toggle                                     |
+| Litra Brightness        | Steps through 25 → 50 → 75 → 100 %               |
+| Litra Warmth            | Steps through 2700 → 3500 → 4500 → 5500 → 6500 K |
+| Litra Brighter / Dimmer | ±10 % brightness                                 |
+| Litra Warmer / Cooler   | ∓400 K colour temperature                        |
+
+Each shows the light's current level.
+
+macOS offers third-party controls only as toggles and buttons, not sliders, so brightness and warmth come in two
+button styles. Pick whichever you like.
+
+The controls run in a sandboxed extension (`controls/LitraControls.swift`) that asks the menu bar app to do the work
+over Darwin notifications (`src/controls.rs`). A tap launches the app if it isn't running. The controls show up only
+after the bundled app has been run from `~/Applications` or `/Applications` at least once.
+
 ## Build & run
 
 ```sh
@@ -26,7 +48,10 @@ cargo test                       # unit tests
 cargo test -- --ignored         # hardware round-trip against a connected light
 ```
 
-Requires macOS 13+. The device protocol comes from the [`litra`](https://crates.io/crates/litra) crate; HID I/O runs on
+Requires macOS 13+ (26+ for the Control Center controls) and Xcode: the controls extension and a small Swift shim
+(`src/reload.swift`, built by `build.rs`) are written in Swift. `scripts/bundle.sh` signs with your "Apple Development"
+identity when it finds one. Override it with `SIGN_IDENTITY`. Without one it signs ad hoc, and macOS may then refuse to
+load the controls. The device protocol comes from the [`litra`](https://crates.io/crates/litra) crate; HID I/O runs on
 a worker thread (`src/device.rs`), the menu lives in `src/ui.rs`, and the slider/unit conversions are in
 `src/mapping.rs`.
 

@@ -1,5 +1,6 @@
 //! Menu bar controller for the Logitech Litra Glow.
 
+mod controls;
 mod device;
 mod mapping;
 mod ui;
